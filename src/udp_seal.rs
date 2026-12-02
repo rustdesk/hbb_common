@@ -1,19 +1,22 @@
 //! Sealed datagrams between a client and its rendezvous server, one message per datagram and no
 //! handshake to lose or reorder.
 //!
-//! A client with no session sends a hello: an HPKE (RFC 9180) base-mode single shot to the
-//! server's X25519 key, which is its signing key converted (a joint use IACR ePrint 2021/509
-//! analyses), so a client that trusts the server key trusts this one. A hello says nothing of who
-//! sent it. The server answers with a welcome sealed under a key exported from that HPKE context
-//! and a fresh nonce, the way Oblivious HTTP answers a request (RFC 9458 §4.4), and the welcome
-//! hands the client a session key. The welcome also carries a fresh server ephemeral whose DH with
-//! the hello's is mixed into its key, Noise NK's `← e, ee`, so a server key taken later opens no
-//! recorded welcome, nor the session after it. The server derives the session key
-//! from a process secret and the key id, the way PSP derives receive keys from the SPI, so it
-//! stores no key per client. Every later datagram in either direction is data: the key id, a
-//! packet number and an AEAD under the session key's subkey for that direction. A sender never
-//! repeats a packet number under a key (RFC 8439 §4), and a receiver checks it against a window
-//! of the latest 1024 (RFC 4303 §3.4.3, kept as the bit ring of RFC 6479).
+//! A client with no session sends a hello: an HPKE (RFC 9180) base-mode single shot to the server's
+//! X25519 key, which is its signing key converted (a joint use IACR ePrint 2021/509 analyses), so a
+//! client that trusts the server key trusts this one. A hello says nothing of who sent it, and is
+//! padded past the welcome that answers it: a hello is free to forge or replay from another's
+//! address, so no answer to one is larger (RFC 9000 §8.1). The server answers with a welcome sealed
+//! under a key exported from that HPKE context and a fresh nonce, the way Oblivious HTTP answers a
+//! request (RFC 9458 §4.4), and the welcome hands the client a session key. The welcome also
+//! carries a fresh server ephemeral whose DH with the hello's is mixed into its key, Noise NK's
+//! `← e, ee`, so a server key taken later opens no recorded welcome, nor the session after it. The
+//! server derives the session key from a process secret and the key id, the way PSP derives receive
+//! keys from the SPI, so it stores no key per client. That secret lasts as long as the process, so
+//! one who reads the server's memory opens every session since it started. Every later datagram in
+//! either direction is data: the key id, a packet number and an AEAD under the session key's subkey
+//! for that direction. A sender never repeats a packet number under a key (RFC 8439 §4), and a
+//! receiver checks it against a window of the latest 1024 (RFC 4303 §3.4.3, kept as the bit ring of
+//! RFC 6479).
 //!
 //! Data to the server may carry a proof: a signature, by the device key the server keeps on record
 //! for the ID, of a value only the two ends of this session can compute (RFC 9266's tls-exporter).
@@ -39,6 +42,7 @@ use sodiumoxide::{
     randombytes::randombytes_into,
 };
 use std::{
+    convert::TryFrom,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -82,8 +86,10 @@ const COOKIE: usize = 16;
 const ECHO: usize = 16;
 /// The server keeps a cookie secret for two minutes and the one before it (WireGuard's).
 const COOKIE_LIFE: Duration = Duration::from_secs(120);
-/// The shortest hello: one with no payload.
-const MIN_HELLO: usize = HDR + ENC + aead::TAGBYTES;
+/// The length of a hello's payload, ahead of it and its padding.
+const LEN: usize = 2;
+/// The shortest hello: the welcome to one with no payload, and room for a reply in it.
+const MIN_HELLO: usize = HDR + ID + NONCE + ENC + 1 + KEY + aead::TAGBYTES + 32;
 
 const KEM_SUITE: &[u8] = b"KEM\x00\x20";
 const HPKE_SUITE: &[u8] = b"HPKE\x00\x20\x00\x01\x00\x03";
@@ -398,6 +404,8 @@ impl Opened {
 struct WelcomeSecret {
     secret: [u8; 32],
     enc: [u8; 32],
+    /// The hello's length, which the welcome never exceeds.
+    hello: usize,
 }
 
 /// How the server seals what it sends back: the welcome for the hello it answers, data after.
@@ -453,11 +461,14 @@ impl ServerKey {
                 let body = hello_body(datagram)?;
                 let enc = array(&body[..ENC])?;
                 let hpke = Hpke::new(&dh(&self.sk, &enc)?, &enc, &self.pk, &hello_info());
-                let payload = open_aead(&hpke.key, hpke.nonce, &[], &body[ENC..])?;
+                let plain = open_aead(&hpke.key, hpke.nonce, &[], &body[ENC..])?;
+                let len = u16::from_be_bytes(array(plain.get(..LEN)?)?) as usize;
+                let payload = plain.get(LEN..LEN + len)?.to_vec();
                 let key_id = new_key_id();
                 let welcome = WelcomeSecret {
                     secret: hpke.export(WELCOME_EXPORT),
                     enc,
+                    hello: datagram.len(),
                 };
                 Some((
                     Opened {
@@ -525,7 +536,7 @@ impl ServerKey {
                 let plain = [&[caps][..], &session, payload].concat();
                 let sealed = seal_aead(&key, aead_nonce, &out, &plain);
                 out.extend_from_slice(&sealed);
-                Some(out)
+                (out.len() <= welcome.hello).then_some(out)
             }
             None => {
                 let proof = match reply.proven {
@@ -703,7 +714,10 @@ impl ClientSeal {
         randombytes_into(&mut sk);
         let enc = x25519::scalarmult_base(&x25519::Scalar(sk)).0;
         let hpke = Hpke::new(&dh(&sk, &self.pk)?, &enc, &self.pk, &hello_info());
-        let body = [&enc[..], &seal_aead(&hpke.key, hpke.nonce, &[], payload)].concat();
+        let len = u16::try_from(payload.len()).ok()?.to_be_bytes();
+        let pad = MIN_HELLO.saturating_sub(HDR + ENC + LEN + payload.len() + aead::TAGBYTES);
+        let plain = [&len[..], payload, &vec![0; pad]].concat();
+        let body = [&enc[..], &seal_aead(&hpke.key, hpke.nonce, &[], &plain)].concat();
         let out = match self.cookie() {
             Some(cookie) => with_cookie(&cookie.bytes, &body),
             None => [&header(KIND_HELLO)[..], &body].concat(),
@@ -983,6 +997,20 @@ mod tests {
             "the server would charge its hello budget for it"
         );
         assert!(server.open(short, || unreachable!()).is_none());
+    }
+
+    #[test]
+    fn a_welcome_is_never_larger_than_its_hello() {
+        let (mut client, server) = pair();
+        let hello = client.seal(b"").unwrap();
+        let (_, mut reply) = server.open(&hello, || 1).unwrap();
+        let welcome = server.seal(&mut reply, 0, b"", || unreachable!()).unwrap();
+        assert!(welcome.len() <= hello.len(), "{} > {}", welcome.len(), hello.len());
+        let (_, mut reply) = server.open(&hello, || 2).unwrap();
+        assert!(
+            server.seal(&mut reply, 0, &[0; 64], || unreachable!()).is_none(),
+            "a forged source would get more than it sent"
+        );
     }
 
     #[test]
@@ -1273,7 +1301,10 @@ mod tests {
         let mut client = ClientSeal::new(&server_pk, Some(device)).unwrap();
         let hello = hex(
             "00525a0101ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369\
-             617fecf10b4216fee9656e146e570df8e254e08f655a3c",
+             617fecf10b2a7d8cb9f4427ef4dfd810be4774cd4829ab0798d7a743311d8e24\
+             e5d9373992a7870c787b6ffdba913c079373a77c5fb81d51e83c404b3dfd62b8\
+             23953a06d7b396c5b4df528dc0e7af2bde04d915d814749186d786e7a0650d60\
+             a70be26261d0bb4cfd3ee9b3a2a0b6bb9a8222aff7363a3c69f895fe739c",
         );
         assert_eq!(server.open(&hello, || 7).unwrap().0.payload, b"hi");
         let cookie = cookie_reply(&hello, [9; COOKIE]).unwrap();
