@@ -3169,6 +3169,36 @@ mod tests {
         test()
     }
 
+    fn with_temp_config(test: impl FnOnce()) {
+        use std::{env, process::Command, thread};
+
+        const PROFILE: &str = "HBB_COMMON_TEST_CONFIG_PROFILE";
+        let selected = env::var(PROFILE).ok();
+        let id = selected
+            .as_deref()
+            .map(|id| uuid::Uuid::parse_str(id).unwrap())
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        let dir = env::temp_dir().join(format!("hbb-config-{id}"));
+        if selected.is_some() {
+            *APP_NAME.write().unwrap() = dir.join("profile").to_str().unwrap().to_owned();
+            assert_eq!(Config::file().parent(), Some(dir.as_path()));
+            assert_eq!(Config2::file().parent(), Some(dir.as_path()));
+            test();
+            return;
+        }
+
+        // APP_NAME and both config caches are process-wide. Run only this test in the child.
+        fs::create_dir(&dir).unwrap();
+        let thread = thread::current();
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env(PROFILE, id.to_string())
+            .status();
+        let used_profile = fs::read_dir(&dir).unwrap().next().is_some();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.unwrap().success() && used_profile);
+    }
+
     #[test]
     fn test_serialize() {
         let cfg: Config = Default::default();
@@ -3387,13 +3417,12 @@ mod tests {
 
     #[test]
     fn test_host_id_refresh_preserves_the_stored_permanent_password() {
-        let gui = Config {
-            id: "123456789".into(),
-            key_confirmed: true,
-            ..Default::default()
-        };
-        with_config_and_hard_settings(gui, HashMap::new(), || {
-            let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        with_temp_config(|| {
+            *CONFIG.write().unwrap() = Config {
+                id: "123456789".into(),
+                key_confirmed: true,
+                ..Default::default()
+            };
             let mut host = Config {
                 id: "987654321".into(),
                 ..Default::default()
