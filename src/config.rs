@@ -510,6 +510,17 @@ impl Config2 {
             decrypt_str_or_original(&config.unlock_pin, PASSWORD_ENC_VERSION);
         config.unlock_pin = unlock_pin;
         store |= store2;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let store = store
+            && (unsafe { libc::geteuid() } != 0
+                || Self::root_owns_profile().unwrap_or_else(|err| {
+                    crate::throttled_log!(
+                        CONFIG_STORE_LOG_INTERVAL,
+                        warn,
+                        "Skipping settings migration: {err}"
+                    );
+                    false
+                }));
         if store {
             config.store();
         }
@@ -518,6 +529,12 @@ impl Config2 {
 
     pub fn file() -> PathBuf {
         Config::file_("2")
+    }
+
+    /// A privileged CLI may inherit a user's config directory. Leave writes there to its owner.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn root_owns_profile() -> crate::ResultType<bool> {
+        Ok(root_controls_path(&Self::file(), false)?)
     }
 
     fn store(&self) {
@@ -668,6 +685,11 @@ impl Config2 {
         })
     }
 
+    /// The PIN carried by this snapshot, even when local policy disables PIN unlock.
+    pub fn snapshot_unlock_pin(&self) -> &str {
+        &self.unlock_pin
+    }
+
     pub fn get() -> Config2 {
         return CONFIG2.read().unwrap().clone();
     }
@@ -723,6 +745,45 @@ impl Config2 {
             }
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn root_controls_path(path: &Path, mut owned_child: bool) -> std::io::Result<bool> {
+    use std::{io::ErrorKind, os::unix::fs::MetadataExt, path::Component};
+
+    if !path.is_absolute() {
+        return Ok(false);
+    }
+    for entry in path.ancestors() {
+        let metadata = match entry.symlink_metadata() {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if path.components().any(|part| part == Component::ParentDir) {
+                    return Ok(false);
+                }
+                owned_child = false;
+                continue;
+            }
+            result => result?,
+        };
+        if metadata.uid() != 0 {
+            return Ok(false);
+        }
+        if metadata.is_symlink() {
+            // Check for a dangling link or a cycle before following its target (e.g. /var on macOS).
+            entry.metadata()?;
+            if !root_controls_path(&entry.with_file_name(entry.read_link()?), owned_child)? {
+                return Ok(false);
+            }
+        } else if metadata.mode() & u32::from(libc::S_IWGRP | libc::S_IWOTH) != 0 {
+            // A sticky directory protects an existing root-owned child, but not a missing name.
+            let sticky_dir = metadata.is_dir() && metadata.mode() & u32::from(libc::S_ISVTX) != 0;
+            if !(sticky_dir && owned_child) {
+                return Ok(false);
+            }
+        }
+        owned_child = true;
+    }
+    Ok(true)
 }
 
 fn keep_encrypted_storage_if_plaintext_unchanged(plain: &str, stored: &str) -> String {
@@ -3532,37 +3593,28 @@ mod tests {
     }
 
     #[test]
-    fn test_network_settings_save_keeps_the_host_confirmed_pin() {
-        with_temp_config(|| {
-            Config::set_unlock_pin("old-test-pin");
-            for (pin, websocket) in [("rotated-test-pin", "Y"), ("", "N")] {
-                let mut host = Config2::get();
-                host.unlock_pin = pin.into();
-                host.options.insert("host-only-option".into(), "Y".into());
-                host.store_with_pin(Some(pin));
-                let file = Config2::file();
-                let before_unlock = fs::read(&file).unwrap();
-
-                Config::cache_unlock_pin(pin);
-                assert_eq!(fs::read(&file).unwrap(), before_unlock);
-                let options = HashMap::from([("allow-websocket".into(), websocket.into())]);
-                Config::set_options(options);
-                assert_eq!(Config2::load().unlock_pin, pin);
-            }
-        });
-    }
-
-    #[test]
     fn test_settings_save_preserves_a_pin_changed_by_another_process() {
         with_temp_config(|| {
-            for (pin, option) in [("rotated-test-pin", "Y"), ("", "N")] {
+            Config::set_unlock_pin("old-test-pin");
+            let file = Config2::file();
+            let option = "allow-websocket";
+            for pin in ["rotated-test-pin", ""] {
                 Config::set_unlock_pin(pin);
                 Config::cache_unlock_pin("stale-test-pin");
-                Config::set_option("allow-websocket".into(), option.into());
-                let saved = Config2::load();
-                assert_eq!(saved.unlock_pin, pin);
+                Config::set_option(option.into(), "N".into());
+                let mut host = Config2::load();
+                assert_eq!(host.unlock_pin, pin);
+                assert_eq!(host.options[option], "N");
                 assert_eq!(Config2::get_for_sync().unwrap().unlock_pin, pin);
-                assert_eq!(saved.options["allow-websocket"], option);
+
+                host.options.insert("host-only-option".into(), "Y".into());
+                host.try_store_with_pin(Some(pin)).unwrap();
+                let before_unlock = fs::read(&file).unwrap();
+                Config::cache_unlock_pin(pin);
+                assert_eq!(Config::get_unlock_pin(), pin);
+                assert_eq!(fs::read(&file).unwrap(), before_unlock);
+                Config::set_options(HashMap::from([(option.into(), "Y".into())]));
+                assert_eq!(Config2::load().unlock_pin, pin);
             }
         });
     }
