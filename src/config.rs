@@ -1764,6 +1764,14 @@ impl Config {
         CONFIG2.read().unwrap().unlock_pin.clone()
     }
 
+    /// Refresh the GUI's in-memory copy of the host's settings PIN.
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    pub fn cache_unlock_pin(pin: &str) {
+        if !Self::is_disable_unlock_pin() {
+            pin.clone_into(&mut CONFIG2.write().unwrap().unlock_pin);
+        }
+    }
+
     pub fn set_unlock_pin(pin: &str) {
         if Self::is_disable_unlock_pin() {
             return;
@@ -3439,6 +3447,27 @@ mod tests {
             let saved = Config::load();
             assert!(saved.password == host.password, "stored password changed");
             assert_eq!(saved.salt, host.salt);
+        });
+    }
+
+    #[test]
+    fn test_network_settings_save_keeps_the_host_confirmed_pin() {
+        with_temp_config(|| {
+            Config::set_unlock_pin("old-test-pin");
+            for (pin, websocket) in [("rotated-test-pin", "Y"), ("", "N")] {
+                let mut host = Config2::get();
+                host.unlock_pin = pin.into();
+                host.options.insert("host-only-option".into(), "Y".into());
+                host.store();
+                let file = Config2::file();
+                let before_unlock = fs::read(&file).unwrap();
+
+                Config::cache_unlock_pin(pin);
+                assert_eq!(fs::read(&file).unwrap(), before_unlock);
+                let options = HashMap::from([("allow-websocket".into(), websocket.into())]);
+                Config::set_options(options);
+                assert_eq!(Config2::load().unlock_pin, pin);
+            }
         });
     }
 
