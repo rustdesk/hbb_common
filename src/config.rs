@@ -672,6 +672,21 @@ impl Config2 {
         return CONFIG2.read().unwrap().clone();
     }
 
+    pub fn set_for_sync(mut incoming: Self, preserved_keys: &[&str]) -> crate::ResultType<bool> {
+        let mut current = CONFIG2.write().unwrap();
+        current.preserve_keys(&mut incoming.options, preserved_keys);
+        if *current == incoming {
+            let stored: Self = try_load_path(Self::file())?;
+            let (pin, _, _) = decrypt_str_or_original(&stored.unlock_pin, PASSWORD_ENC_VERSION);
+            if pin == incoming.unlock_pin {
+                return Ok(false);
+            }
+        }
+        incoming.try_store_with_pin(Some(&incoming.unlock_pin))?;
+        *current = incoming;
+        Ok(true)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn cache_from_shared_profile(cfg: Self) {
         *CONFIG2.write().unwrap() = cfg;
