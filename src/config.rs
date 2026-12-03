@@ -521,29 +521,38 @@ impl Config2 {
     }
 
     fn store(&self) {
+        self.store_with_pin(None);
+    }
+
+    fn store_with_pin(&self, pin: Option<&str>) {
+        if let Err(err) = self.try_store_with_pin(pin) {
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                error,
+                "Failed to store config2: {err}"
+            );
+        }
+    }
+
+    fn try_store_with_pin(&self, pin: Option<&str>) -> crate::ResultType<()> {
+        let path = Self::file();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _file_lock = Self::lock_directory(&path)?;
         let mut config = self.clone();
-        let stored = match try_load_path_for_store::<Self>(Self::file()) {
-            Ok(mut stored) => {
-                if stored.trusted_devices_v2().is_err() {
-                    crate::throttled_log!(
-                        CONFIG_STORE_LOG_INTERVAL,
-                        warn,
-                        "Invalid trusted-device grants field; saving settings without V2 trust credentials"
-                    );
-                    stored.trusted_devices_v2 = None;
-                }
-                stored
-            }
-            Err(err) => {
-                crate::throttled_log!(
-                    CONFIG_STORE_LOG_INTERVAL,
-                    error,
-                    "Failed to read config2; skipping save: {}",
-                    err
-                );
-                return;
-            }
+        let mut stored: Self = if pin.is_none() && !self.unlock_pin.is_empty() {
+            // A writer with a cached PIN cannot recover a damaged profile's current PIN.
+            try_load_path(path.clone())?
+        } else {
+            try_load_path_for_store(path.clone())?
         };
+        if stored.trusted_devices_v2().is_err() {
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                warn,
+                "Invalid trusted-device grants field; saving settings without V2 trust credentials"
+            );
+            stored.trusted_devices_v2 = None;
+        }
         // Ordinary settings must not restore grants from a stale snapshot.
         config.trusted_devices_v2 = stored.trusted_devices_v2;
         config.trusted_devices = stored.trusted_devices;
@@ -557,9 +566,37 @@ impl Config2 {
                 keep_encrypted_storage_if_plaintext_unchanged(&socks.password, stored_password);
             config.socks = Some(socks);
         }
-        config.unlock_pin =
-            keep_encrypted_storage_if_plaintext_unchanged(&config.unlock_pin, &stored.unlock_pin);
-        Config::store_(&config, "2");
+        // Only an explicit PIN change or an authoritative full sync owns this field.
+        let (disk_pin, _, migrate) =
+            decrypt_str_or_original(&stored.unlock_pin, PASSWORD_ENC_VERSION);
+        let pin = pin.unwrap_or(&disk_pin);
+        config.unlock_pin = if migrate || pin != disk_pin {
+            encrypt_str_or_original(pin, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
+        } else {
+            stored.unlock_pin
+        };
+        store_path(path, &config)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn lock_directory(path: &Path) -> crate::ResultType<fs::File> {
+        use std::os::fd::AsRawFd;
+
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow!("Missing settings directory"))?;
+        fs::create_dir_all(dir)?;
+        // confy replaces the TOML by rename. Its directory stays the same across writers.
+        let file = fs::File::open(dir)?;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(file);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err.into());
+            }
+        }
     }
 
     pub fn get_trusted_devices_v2() -> crate::ResultType<String> {
@@ -601,7 +638,10 @@ impl Config2 {
     pub fn sync_trusted_devices(&self) -> crate::ResultType<()> {
         self.trusted_devices_v2()?;
         let mut current = CONFIG2.write().unwrap();
-        let mut stored: Self = try_load_path(Self::file())?;
+        let path = Self::file();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _file_lock = Self::lock_directory(&path)?;
+        let mut stored: Self = try_load_path(path.clone())?;
         if stored.trusted_devices != self.trusted_devices
             || stored.trusted_devices_v2 != self.trusted_devices_v2
         {
@@ -609,7 +649,7 @@ impl Config2 {
             stored
                 .trusted_devices_v2
                 .clone_from(&self.trusted_devices_v2);
-            store_path(Self::file(), &stored)?;
+            store_path(path, &stored)?;
         }
         current.trusted_devices = stored.trusted_devices;
         current.trusted_devices_v2 = stored.trusted_devices_v2;
@@ -621,6 +661,7 @@ impl Config2 {
         // The login-screen server can share this file with the system service.
         let stored: Self = try_load_path(Self::file())?;
         Ok(Self {
+            unlock_pin: decrypt_str_or_original(&stored.unlock_pin, PASSWORD_ENC_VERSION).0,
             trusted_devices: stored.trusted_devices,
             trusted_devices_v2: stored.trusted_devices_v2,
             ..current.clone()
@@ -631,13 +672,18 @@ impl Config2 {
         return CONFIG2.read().unwrap().clone();
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn cache_from_shared_profile(cfg: Self) {
+        *CONFIG2.write().unwrap() = cfg;
+    }
+
     pub fn set(cfg: Config2) -> bool {
         let mut lock = CONFIG2.write().unwrap();
         if *lock == cfg {
             return false;
         }
         *lock = cfg;
-        lock.store();
+        lock.store_with_pin(Some(&lock.unlock_pin));
         true
     }
 
@@ -649,7 +695,7 @@ impl Config2 {
             return false;
         }
         *current = incoming;
-        current.store();
+        current.store_with_pin(Some(&current.unlock_pin));
         true
     }
 
@@ -1776,12 +1822,32 @@ impl Config {
         if Self::is_disable_unlock_pin() {
             return;
         }
-        let mut config = CONFIG2.write().unwrap();
-        if pin == config.unlock_pin {
-            return;
+        if let Err(err) = Self::try_set_unlock_pin(pin) {
+            log::error!("Failed to save the settings PIN: {err}");
         }
-        config.unlock_pin = pin.to_string();
-        config.store();
+    }
+
+    pub fn try_set_unlock_pin(pin: &str) -> crate::ResultType<()> {
+        anyhow::ensure!(!Self::is_disable_unlock_pin(), "Unlock PIN is disabled");
+        let mut config = CONFIG2.write().unwrap();
+        let path = Config2::file();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let _file_lock = Config2::lock_directory(&path)?;
+        let mut stored: Config2 = try_load_path(path.clone())?;
+        let encoded = keep_encrypted_storage_if_plaintext_unchanged(pin, &stored.unlock_pin);
+        if !pin.is_empty() {
+            let (plain, encrypted, _) = decrypt_str_or_original(&encoded, PASSWORD_ENC_VERSION);
+            anyhow::ensure!(
+                encrypted && plain == pin,
+                "Could not encrypt the settings PIN"
+            );
+        }
+        if encoded != stored.unlock_pin {
+            stored.unlock_pin = encoded;
+            store_path(path, &stored)?;
+        }
+        pin.clone_into(&mut config.unlock_pin);
+        Ok(())
     }
 
     pub fn get() -> Config {
@@ -3458,7 +3524,7 @@ mod tests {
                 let mut host = Config2::get();
                 host.unlock_pin = pin.into();
                 host.options.insert("host-only-option".into(), "Y".into());
-                host.store();
+                host.store_with_pin(Some(pin));
                 let file = Config2::file();
                 let before_unlock = fs::read(&file).unwrap();
 
@@ -3468,6 +3534,47 @@ mod tests {
                 Config::set_options(options);
                 assert_eq!(Config2::load().unlock_pin, pin);
             }
+        });
+    }
+
+    #[test]
+    fn test_settings_save_preserves_a_pin_changed_by_another_process() {
+        with_temp_config(|| {
+            for (pin, option) in [("rotated-test-pin", "Y"), ("", "N")] {
+                Config::set_unlock_pin(pin);
+                Config::cache_unlock_pin("stale-test-pin");
+                Config::set_option("allow-websocket".into(), option.into());
+                let saved = Config2::load();
+                assert_eq!(saved.unlock_pin, pin);
+                assert_eq!(Config2::get_for_sync().unwrap().unlock_pin, pin);
+                assert_eq!(saved.options["allow-websocket"], option);
+            }
+        });
+    }
+
+    #[test]
+    fn test_failed_pin_save_keeps_the_previous_pin() {
+        with_temp_config(|| {
+            Config::set_unlock_pin("original-test-pin");
+            let path = Config2::file();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 1;
+                let _reader = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&path)
+                    .unwrap();
+                assert!(Config::try_set_unlock_pin("replacement-test-pin").is_err());
+                assert_eq!(Config2::load().unlock_pin, "original-test-pin");
+                assert_eq!(Config::get_unlock_pin(), "original-test-pin");
+            }
+            fs::write(&path, "[invalid").unwrap();
+            assert!(Config::try_set_unlock_pin("replacement-test-pin").is_err());
+            assert_eq!(Config::get_unlock_pin(), "original-test-pin");
+            Config::set_option("allow-websocket".into(), "Y".into());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "[invalid");
         });
     }
 
