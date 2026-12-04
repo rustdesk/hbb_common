@@ -3565,6 +3565,25 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_privileged_pin_profile_requires_root_controlled_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_config(|| {
+            let path = Config2::file();
+            fs::write(&path, "").unwrap();
+            if unsafe { libc::geteuid() } == 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+            }
+            assert!(!Config2::root_owns_profile().unwrap());
+            assert!(root_controls_path(Path::new("/"), false).unwrap());
+            assert!(!root_controls_path(Path::new("settings.toml"), false).unwrap());
+            let missing_parent = path.with_file_name("missing").join("../settings.toml");
+            assert!(!root_controls_path(&missing_parent, false).unwrap());
+        });
+    }
+
     #[test]
     fn test_host_id_refresh_preserves_the_stored_permanent_password() {
         with_temp_config(|| {
