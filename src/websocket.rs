@@ -28,11 +28,12 @@ use tokio::{
     time::timeout,
 };
 use tokio_native_tls::native_tls::TlsConnector;
+use tokio_rustls::rustls;
 use tokio_tungstenite::{
     client_async_tls_with_config, connect_async_tls_with_config,
     tungstenite::protocol::Message as WsMessage, Connector, MaybeTlsStream, WebSocketStream,
 };
-use tungstenite::client::IntoClientRequest;
+use tungstenite::{client::IntoClientRequest, error::TlsError};
 
 /// tungstenite's own defaults. `set_max_packet_length` clamps to these, so `usize::MAX` puts the
 /// transport back exactly where it started rather than above it.
@@ -114,6 +115,39 @@ impl WsFramedStream {
                 };
                 Ok(connector)
             }
+        }
+    }
+
+    /// A certificate validation failure is the only error that disabling certificate
+    /// verification could fix; retrying on anything else (a reset, a timeout, a protocol
+    /// failure) lets an attacker force the insecure downgrade.
+    ///
+    /// Rustls reports the reason structurally. The tokio-tungstenite fork wraps rustls
+    /// handshake failures in an `io::Error` whose source is the structured (downcastable)
+    /// rustls error, so it is recovered by downcast. Native-tls exposes no structured
+    /// certificate status, so OpenSSL's canonical verification reason is matched and its
+    /// other backends stay fail-closed on unrecognized errors.
+    fn is_certificate_error(e: &tungstenite::Error) -> bool {
+        fn is_rustls_certificate_error(e: &rustls::Error) -> bool {
+            matches!(
+                e,
+                rustls::Error::InvalidCertificate(_)
+                    | rustls::Error::NoCertificatesPresented
+                    | rustls::Error::UnsupportedNameType
+            )
+        }
+        match e {
+            tungstenite::Error::Tls(TlsError::Rustls(e)) => is_rustls_certificate_error(e),
+            // The fork's rustls connector reports handshake failures this way.
+            tungstenite::Error::Io(e) => e
+                .get_ref()
+                .and_then(|s| s.downcast_ref::<rustls::Error>())
+                .map(is_rustls_certificate_error)
+                .unwrap_or(false),
+            tungstenite::Error::Tls(TlsError::Native(e)) => {
+                e.to_string().contains("certificate verify failed")
+            }
+            _ => false,
         }
     }
 
@@ -222,7 +256,7 @@ impl WsFramedStream {
                 }
             }
             Err(e) => match (tls_type, is_tls_type_cached, danger_accept_invalid_cert) {
-                (TlsType::Rustls, _, None) => {
+                (TlsType::Rustls, _, None) if Self::is_certificate_error(&e) => {
                     log::warn!(
                             "WebSocket connection with rustls-tls failed, try accept invalid certs: {}, {:?}",
                             url,
@@ -258,7 +292,7 @@ impl WsFramedStream {
                     )
                     .await
                 }
-                (TlsType::NativeTls, _, None) => {
+                (TlsType::NativeTls, _, None) if Self::is_certificate_error(&e) => {
                     log::warn!(
                             "WebSocket connection with native-tls failed, try accept invalid certs: {}, {:?}",
                             url,
@@ -292,7 +326,11 @@ impl WsFramedStream {
                             return Err(anyhow::Error::new(e).context(message));
                         }
                     }
-                    let message = format!("WebSocket error: {e}");
+                    let message = if Self::is_certificate_error(&e) {
+                        format!("WebSocket certificate verification failed: {e}")
+                    } else {
+                        format!("WebSocket error: {e}")
+                    };
                     Err(anyhow::Error::new(e).context(message))
                 }
             },
@@ -580,8 +618,16 @@ mod proxy_tests;
 mod tests {
     use super::*;
     use crate::config::{keys, Config};
+    use crate::tls::reset_tls_cache;
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::sync::Mutex;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::accept_async;
     use tungstenite::protocol::Role;
+
+    // The fallback behavior tests share the global Config and TLS cache; serialize them.
+    static TLS_FALLBACK_TESTS: Mutex<()> = Mutex::new(());
 
     async fn ws_from_tcp(stream: TcpStream, addr: SocketAddr) -> WsFramedStream {
         let ws_stream =
@@ -901,5 +947,204 @@ mod tests {
             ),
             Err(_) => panic!("next() hung on a fragmented message over the cap"),
         }
+    }
+
+    fn self_signed_acceptor() -> TlsAcceptor {
+        let cert =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/data/websocket-cert.pem"))
+                .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!("../tests/data/websocket-key.pem"))
+            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    // A wss:// endpoint serving the self-signed certificate, tolerant of the retried
+    // handshake attempts a fallback produces.
+    async fn spawn_wss_endpoint() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "wss://127.0.0.1:{}/ws/id",
+            listener.local_addr().unwrap().port()
+        );
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(tls) = self_signed_acceptor().accept(tcp).await else {
+                    continue;
+                };
+                // Serve repeatedly: the insecure fallback retry dials a second time.
+                let _ = accept_async(tls).await;
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn certificate_error_classifier_accepts_rustls_certificate_failures() {
+        // The fork's rustls connector reports handshake failures as Error::Io with the
+        // structured rustls error as its source; both wrappings must be recognized.
+        let rustls_cases: [fn() -> rustls::Error; 3] = [
+            || rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            || rustls::Error::NoCertificatesPresented,
+            || rustls::Error::UnsupportedNameType,
+        ];
+        let wrappings: [fn(rustls::Error) -> tungstenite::Error; 2] = [
+            |e| tungstenite::Error::Tls(TlsError::Rustls(Box::new(e))),
+            |e| tungstenite::Error::Io(io::Error::new(ErrorKind::InvalidData, e)),
+        ];
+        for wrap in wrappings {
+            for mk in rustls_cases {
+                let e = wrap(mk());
+                assert!(
+                    WsFramedStream::is_certificate_error(&e),
+                    "expected a certificate failure: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn certificate_error_classifier_rejects_non_certificate_failures() {
+        let reset = tungstenite::Error::Io(Error::new(ErrorKind::ConnectionReset, "reset"));
+        let decrypt = io::Error::new(ErrorKind::InvalidData, rustls::Error::DecryptError);
+        for e in [
+            reset,
+            tungstenite::Error::Io(decrypt),
+            tungstenite::Error::Tls(tungstenite::error::TlsError::InvalidDnsName),
+            tungstenite::Error::Tls(tungstenite::error::TlsError::Rustls(Box::new(
+                rustls::Error::DecryptError,
+            ))),
+            tungstenite::Error::AlreadyClosed,
+        ] {
+            assert!(
+                !WsFramedStream::is_certificate_error(&e),
+                "not a certificate failure: {:?}",
+                e
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_wss_fails_closed_with_clear_certificate_error() {
+        let _guard = TLS_FALLBACK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
+        Config::set_option(
+            keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK.to_string(),
+            "N".to_string(),
+        );
+        reset_tls_cache();
+        let (url, server) = spawn_wss_endpoint().await;
+
+        let result = WsFramedStream::new(&url, None, 5_000).await;
+
+        assert!(
+            result.is_err(),
+            "strict wss must refuse a self-signed certificate"
+        );
+        #[cfg(target_os = "linux")]
+        match &result {
+            Err(err) => assert!(
+                err.to_string().contains("certificate verification failed"),
+                "the failure must name the certificate problem: {}",
+                err
+            ),
+            Ok(_) => unreachable!(),
+        }
+        assert!(
+            get_cached_tls_type(&url).is_none(),
+            "a refused connection must not poison the tls cache"
+        );
+
+        server.abort();
+        Config::set_option(
+            keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK.to_string(),
+            previous,
+        );
+        reset_tls_cache();
+    }
+
+    #[tokio::test]
+    async fn insecure_fallback_connects_after_certificate_failure() {
+        let _guard = TLS_FALLBACK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
+        Config::set_option(
+            keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK.to_string(),
+            "Y".to_string(),
+        );
+        reset_tls_cache();
+        let (url, server) = spawn_wss_endpoint().await;
+
+        let ws = WsFramedStream::new(&url, None, 5_000)
+            .await
+            .expect("wss with the fallback option must reach a self-signed host");
+
+        assert_eq!(
+            get_cached_tls_accept_invalid_cert(&url),
+            Some(true),
+            "the fallback must be remembered for the host it was needed on"
+        );
+        drop(ws);
+        server.abort();
+        Config::set_option(
+            keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK.to_string(),
+            previous,
+        );
+        reset_tls_cache();
+    }
+
+    // A plain TCP endpoint that closes each connection at once: the failure is an I/O
+    // error, not a certificate failure, so no downgrade may happen even with the
+    // fallback option enabled.
+    #[tokio::test]
+    async fn insecure_fallback_skipped_on_non_certificate_error() {
+        let _guard = TLS_FALLBACK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = Config::get_option(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
+        Config::set_option(
+            keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK.to_string(),
+            "Y".to_string(),
+        );
+        reset_tls_cache();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "wss://127.0.0.1:{}/ws/id",
+            listener.local_addr().unwrap().port()
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                drop(tcp);
+            }
+        });
+
+        let result = WsFramedStream::new(&url, None, 5_000).await;
+
+        assert!(
+            result.is_err(),
+            "a non-certificate failure must not downgrade"
+        );
+        assert!(
+            get_cached_tls_type(&url).is_none(),
+            "a refused connection must not poison the tls cache"
+        );
+
+        server.abort();
+        Config::set_option(
+            keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK.to_string(),
+            previous,
+        );
+        reset_tls_cache();
     }
 }
