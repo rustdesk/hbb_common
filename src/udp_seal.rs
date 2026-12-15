@@ -1017,10 +1017,17 @@ mod tests {
         let hello = client.seal(b"").unwrap();
         let (_, mut reply) = server.open(&hello, || 1).unwrap();
         let welcome = server.seal(&mut reply, 0, b"", || unreachable!()).unwrap();
-        assert!(welcome.len() <= hello.len(), "{} > {}", welcome.len(), hello.len());
+        assert!(
+            welcome.len() <= hello.len(),
+            "{} > {}",
+            welcome.len(),
+            hello.len()
+        );
         let (_, mut reply) = server.open(&hello, || 2).unwrap();
         assert!(
-            server.seal(&mut reply, 0, &[0; 64], || unreachable!()).is_none(),
+            server
+                .seal(&mut reply, 0, &[0; 64], || unreachable!())
+                .is_none(),
             "a forged source would get more than it sent"
         );
     }
