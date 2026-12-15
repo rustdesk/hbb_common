@@ -136,6 +136,9 @@ pub fn hello_cookie(datagram: &[u8]) -> Option<[u8; COOKIE]> {
 /// The server's answer to a hello past its budget: shorter than any hello, so it amplifies
 /// nothing.
 pub fn cookie_reply(hello: &[u8], cookie: [u8; COOKIE]) -> Option<Vec<u8>> {
+    if !is_hello(hello) {
+        return None;
+    }
     let echo = hello_body(hello)?.get(..ECHO)?;
     Some([&header(KIND_COOKIE)[..], echo, &cookie].concat())
 }
@@ -317,17 +320,26 @@ fn open_data(session: &[u8; 32], kind: u8, datagram: &[u8]) -> Option<(u64, Vec<
     open_aead(&key, pn_nonce(pn), ad, &datagram[HDR + ID + PN..]).map(|payload| (pn, payload))
 }
 
-const WINDOW: u64 = 1024;
-
-/// The packet numbers a receiver has accepted under one key: the highest and the 1023 below it,
-/// one bit each in a ring indexed by the number.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReplayWindow {
+/// The packet numbers a receiver has accepted under one key: the highest and those below it that
+/// fit `WORDS` of 64, one bit each in a ring indexed by the number. 1024 numbers unless said.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplayWindow<const WORDS: usize = 16> {
     top: u64,
-    bits: [u64; WINDOW as usize / 64],
+    bits: [u64; WORDS],
 }
 
-impl ReplayWindow {
+impl<const WORDS: usize> Default for ReplayWindow<WORDS> {
+    fn default() -> Self {
+        Self {
+            top: 0,
+            bits: [0; WORDS],
+        }
+    }
+}
+
+impl<const WORDS: usize> ReplayWindow<WORDS> {
+    const WINDOW: u64 = WORDS as u64 * 64;
+
     /// Whether `pn` is new, recording it if so.
     pub fn accept(&mut self, pn: u64) -> bool {
         let n = match pn.checked_add(1) {
@@ -335,15 +347,15 @@ impl ReplayWindow {
             None => return false,
         };
         if n > self.top {
-            if n - self.top >= WINDOW {
-                self.bits = Default::default();
+            if n - self.top >= Self::WINDOW {
+                self.bits = [0; WORDS];
             } else {
                 for m in self.top + 1..n {
                     self.set(m, false);
                 }
             }
             self.top = n;
-        } else if self.top - n >= WINDOW || self.get(n) {
+        } else if self.top - n >= Self::WINDOW || self.get(n) {
             return false;
         }
         self.set(n, true);
@@ -351,11 +363,11 @@ impl ReplayWindow {
     }
 
     fn get(&self, n: u64) -> bool {
-        self.bits[(n % WINDOW / 64) as usize] >> (n % 64) & 1 == 1
+        self.bits[(n % Self::WINDOW / 64) as usize] >> (n % 64) & 1 == 1
     }
 
     fn set(&mut self, n: u64, seen: bool) {
-        let word = &mut self.bits[(n % WINDOW / 64) as usize];
+        let word = &mut self.bits[(n % Self::WINDOW / 64) as usize];
         if seen {
             *word |= 1 << (n % 64);
         } else {
@@ -563,10 +575,14 @@ struct Hello {
 
 /// A server's cookie for this client's address, not its socket.
 #[derive(Clone, Copy)]
-pub struct Cookie {
+struct Cookie {
     bytes: [u8; COOKIE],
     at: Instant,
 }
+
+/// A server numbers what it sends every client from one counter, so two datagrams to one client
+/// that swap places are apart by all that went to the others between them: 65,536 numbers fit.
+const PUSH_WORDS: usize = 1024;
 
 struct Session {
     key_id: u64,
@@ -574,7 +590,7 @@ struct Session {
     caps: u8,
     /// Shared with the one-shots sealed under this session: one counter per key (RFC 8439 §4).
     next_pn: Arc<AtomicU64>,
-    window: ReplayWindow,
+    window: Box<ReplayWindow<PUSH_WORDS>>,
     /// The server said it holds the device's proof of this session.
     proven: bool,
 }
@@ -650,13 +666,9 @@ impl ClientSeal {
         self.device = device;
     }
 
-    /// The cookie later hellos carry, for a one-off socket to the same server to carry too.
-    pub fn cookie(&self) -> Option<Cookie> {
+    /// The cookie later hellos carry.
+    fn cookie(&self) -> Option<Cookie> {
         self.cookie.filter(|c| c.at.elapsed() < COOKIE_LIFE)
-    }
-
-    pub fn set_cookie(&mut self, cookie: Option<Cookie>) {
-        self.cookie = cookie;
     }
 
     /// A cookie reply to the latest hello: the hello to send again with it, once per hello. The
@@ -755,7 +767,7 @@ impl ClientSeal {
                     key: array(&plain[1..1 + KEY])?,
                     caps: plain[0],
                     next_pn: Arc::new(AtomicU64::new(0)),
-                    window: ReplayWindow::default(),
+                    window: Box::default(),
                     proven: false,
                 });
                 self.hello = None;
@@ -1060,9 +1072,30 @@ mod tests {
         );
     }
 
+    // The server numbers its pushes to every client from one counter.
+    #[test]
+    fn a_push_that_thousands_to_other_clients_overtook_still_opens() {
+        let (mut client, server, key_id) = established();
+        let push = |pn| {
+            server
+                .seal(&mut Reply::push(key_id), 0, b"punch hole", || pn)
+                .unwrap()
+        };
+        assert!(client.open(&push(50_000)).is_some());
+        assert!(client.open(&push(10_000)).is_some());
+        assert!(client.open(&push(10_000)).is_none());
+    }
+
+    #[test]
+    fn a_datagram_shorter_than_a_hello_gets_no_cookie() {
+        let hello = pair().0.hello(b"").unwrap();
+        assert!(cookie_reply(&hello, [9; COOKIE]).is_some());
+        assert!(cookie_reply(&hello[..HDR + ECHO], [9; COOKIE]).is_none());
+    }
+
     #[test]
     fn the_replay_window_keeps_1024_numbers() {
-        let mut w = ReplayWindow::default();
+        let mut w = <ReplayWindow>::default();
         assert!(w.accept(0) && !w.accept(0));
         assert!(w.accept(2000) && w.accept(977) && !w.accept(977) && !w.accept(976));
         assert!(w.accept(1999) && !w.accept(2000) && !w.accept(u64::MAX));
