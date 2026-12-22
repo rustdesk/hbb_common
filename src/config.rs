@@ -3913,6 +3913,7 @@ mod tests {
 
     #[test]
     fn peer_keyboard_mode_with_display_override() {
+        crate::test::init_config();
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let key = keys::OPTION_KEYBOARD_MODE;
         OVERWRITE_DISPLAY_SETTINGS
