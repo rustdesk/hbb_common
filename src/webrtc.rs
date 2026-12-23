@@ -404,12 +404,18 @@ impl WebRTCStream {
         if !matches!(u.scheme(), "turn" | "turns" | "stun" | "stuns") {
             return None;
         }
+        // RFC 7064 / RFC 7065 default ports: 3478 for stun/turn, 5349 for stuns/turns.
+        let default_port = if matches!(u.scheme(), "stuns" | "turns") {
+            5349
+        } else {
+            3478
+        };
         // Two accepted spellings parse differently: `turn://user:pass@host:port` has an authority
         // and is the only form that can carry credentials, while the RFC 7065 `turn:host:port` is
         // cannot-be-a-base, so `host_str()` is None and the whole `host:port` lands in the path.
         let (host, port) = match u.host_str() {
-            Some(host) => (host.to_owned(), u.port().unwrap_or(3478)),
-            None => Self::split_host_port(u.path())?,
+            Some(host) => (host.to_owned(), u.port().unwrap_or(default_port)),
+            None => Self::split_host_port(u.path(), default_port)?,
         };
         if host.is_empty() {
             return None;
@@ -438,8 +444,31 @@ impl WebRTCStream {
             );
             return None;
         }
+        // Preserve `?transport=tcp|udp` on TURN/TURNS URLs (RFC 7065); STUN/STUNS reject query
+        // parameters in webrtc-ice (`ErrStunQuery`), so only forward transport for TURN schemes.
+        let mut formatted = format!("{}:{}:{}", u.scheme(), host, port);
+        if matches!(u.scheme(), "turn" | "turns") {
+            let mut transport: Option<&'static str> = None;
+            for (k, v) in u.query_pairs() {
+                if k == "transport" {
+                    let lower = v.to_ascii_lowercase();
+                    transport = match lower.as_str() {
+                        "tcp" => Some("tcp"),
+                        "udp" => Some("udp"),
+                        _ => {
+                            log::warn!("Ignoring TURN server {formatted}: invalid transport '{v}'");
+                            return None;
+                        }
+                    };
+                }
+            }
+            if let Some(t) = transport {
+                formatted.push_str("?transport=");
+                formatted.push_str(t);
+            }
+        }
         Some(RTCIceServer {
-            urls: vec![format!("{}:{}:{}", u.scheme(), host, port)],
+            urls: vec![formatted],
             username,
             credential,
             ..Default::default()
@@ -448,17 +477,27 @@ impl WebRTCStream {
 
     /// Split `host[:port]` from an RFC 7065 URL path, defaulting the port. Bracketed IPv6
     /// literals keep their brackets, which is the form webrtc-rs re-parses.
-    fn split_host_port(path: &str) -> Option<(String, u16)> {
+    fn split_host_port(path: &str, default_port: u16) -> Option<(String, u16)> {
         let rest = path.split(['?', '#']).next().unwrap_or_default();
         if rest.is_empty() {
             return None;
         }
         if let Some(after_open) = rest.strip_prefix('[') {
             let (host, tail) = after_open.split_once(']')?;
-            let port = tail
-                .strip_prefix(':')
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(3478);
+            let port = if tail.is_empty() {
+                default_port
+            } else if let Some(p) = tail.strip_prefix(':') {
+                match p.parse() {
+                    Ok(port) => port,
+                    Err(_) => {
+                        log::warn!("Ignoring ICE server {rest}: invalid port");
+                        return None;
+                    }
+                }
+            } else {
+                log::warn!("Ignoring ICE server {rest}: invalid IPv6 host/port");
+                return None;
+            };
             return Some((format!("[{host}]"), port));
         }
         // An unbracketed IPv6 literal has no unambiguous split point — `2001:db8::1` would be cut
@@ -479,7 +518,7 @@ impl WebRTCStream {
                     None
                 }
             },
-            _ => Some((rest.to_owned(), 3478)),
+            _ => Some((rest.to_owned(), default_port)),
         }
     }
 
@@ -1565,6 +1604,41 @@ mod tests {
                 .unwrap_or_default()
                 .urls[0],
             "turn:example.com:3478"
+        );
+
+        // RFC 7064/7065 default port for stuns/turns is 5349, and `?transport=tcp|udp` is
+        // preserved on TURN/TURNS URLs while STUN/STUNS continue to strip query parameters.
+        for (input, expected) in [
+            ("turns://123:321@example.com", "turns:example.com:5349"),
+            (
+                "turns://123:321@example.com:443?transport=tcp",
+                "turns:example.com:443?transport=tcp",
+            ),
+            (
+                "turn://123:321@example.com?transport=TCP",
+                "turn:example.com:3478?transport=tcp",
+            ),
+            (
+                "turn://123:321@example.com:3478?transport=udp",
+                "turn:example.com:3478?transport=udp",
+            ),
+            ("stuns://example.com", "stuns:example.com:5349"),
+            ("stuns:example.com", "stuns:example.com:5349"),
+            ("stuns:[2001:db8::1]", "stuns:[2001:db8::1]:5349"),
+        ] {
+            assert_eq!(
+                WebRTCStream::get_ice_server_from_url(input)
+                    .unwrap_or_default()
+                    .urls[0],
+                expected,
+                "parsing {input}"
+            );
+        }
+
+        // Invalid TURN transport values are dropped rather than passed to webrtc-ice.
+        assert_eq!(
+            WebRTCStream::get_ice_server_from_url("turn://123:321@example.com?transport=sctp"),
+            None
         );
 
         // Userinfo arrives percent-encoded from the URL parser; the TURN server wants the
