@@ -312,6 +312,44 @@ pub fn get_exe_time() -> SystemTime {
     })
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static CACHED_MACHINE_UID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Prime the UUID cache without touching the key pair or loading the ID configuration.
+#[cfg(windows)]
+pub fn try_cache_machine_uid() -> bool {
+    if let Some(uid) = CACHED_MACHINE_UID.get() {
+        return !uid.is_empty();
+    }
+    let id = match machine_uid::get() {
+        Ok(id) => id,
+        Err(e) => {
+            crate::throttled_log!(
+                time::Duration::from_secs(5),
+                warn,
+                "Failed to get machine uid: {e}"
+            );
+            return false;
+        }
+    };
+    if id.is_empty() {
+        return false;
+    }
+    let uid = CACHED_MACHINE_UID.get_or_init(|| id.into_bytes());
+    !uid.is_empty()
+}
+
+/// Keep the original bytes because the UUID also determines how the device ID is stored.
+#[cfg(windows)]
+pub fn cache_machine_uid(uid: String) -> bool {
+    if uuid::Uuid::try_parse(&uid).is_err() {
+        return false;
+    }
+    !CACHED_MACHINE_UID
+        .get_or_init(|| uid.into_bytes())
+        .is_empty()
+}
+
 /// Known cases where machine_uid::get() may fail:
 /// - Windows shutdown: "The media is write protected. (os error 19)"
 /// - macOS (hard to reproduce, reproduced at login screen): "No matching IOPlatformUUID in `ioreg -rd1 -c IOPlatformExpertDevice` command"
@@ -320,13 +358,10 @@ pub fn get_uuid() -> Vec<u8> {
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        static CACHED_MACHINE_UID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         // Throttle only applies to the fallback machine_uid::get() log below, not the Once::call_once retry logs.
         static LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-        // Only macOS needs retry logic here because:
-        // - macOS: in testing, only one failure occurred when reading at 50ms intervals, so retry helps
-        // - Windows: failures during shutdown are persistent, retrying is pointless
+        // On macOS a brief retry can recover from a transient ioreg failure.
         #[cfg(target_os = "macos")]
         {
             static INIT: std::sync::Once = std::sync::Once::new();
