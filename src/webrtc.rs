@@ -632,6 +632,11 @@ impl WebRTCStream {
         // Create a SettingEngine and enable Detach
         let mut s = SettingEngine::default();
         s.detach_data_channels();
+        // The crate default (64) drops a record that arrives 64 or more behind the newest
+        // one, and SCTP has to send its data again: a path that reorders packets then
+        // behaves like a lossy one. Keep this a multiple of 64, the word size of the
+        // crate's window mask.
+        s.set_dtls_replay_protection_window(1024);
         s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         // Answerer only: `remote_endpoint` is empty when this side is the offerer. The
         // desktop controller keeps the crate default so it stays an unchanged comparison
