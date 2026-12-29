@@ -139,7 +139,7 @@ impl Encoder<Bytes> for BytesCodec {
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"));
         }
-        buf.extend(data);
+        buf.extend_from_slice(&data);
         Ok(())
     }
 }
